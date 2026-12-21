@@ -1,0 +1,92 @@
+name: GitOps laboratory
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/cluster.yml']
+permissions:
+  contents: write
+concurrency: classroom-cluster
+jobs:
+  cluster:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Deploy and verify
+        run: |
+          set -eo pipefail
+          mkdir out
+          exec > >(tee out/session.txt) 2>&1
+          git config user.name 778tre
+          git config user.email 69422160+778tre@users.noreply.github.com
+          curl -fsSL --retry 3 https://github.com/k3d-io/k3d/releases/download/v5.9.0/k3d-linux-amd64 -o /tmp/k3d
+          chmod +x /tmp/k3d
+          /tmp/k3d cluster create devops15 --servers 1 --agents 0 --image rancher/k3s:v1.35.9-k3s1 --api-port 127.0.0.1:6550 --k3s-arg '--disable=traefik@server:0' --k3s-arg '--disable=servicelb@server:0' --wait --timeout 180s
+          docker pull nginx:1.31.10-alpine
+          /tmp/k3d image import nginx:1.31.10-alpine -c devops15
+          kubectl create namespace devops-demo
+          kubectl create namespace argocd
+          kubectl apply -n argocd --server-side -f https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.1/manifests/install.yaml >/dev/null
+          function app(){ kubectl -n argocd get application demo-web -o json | jq -r '[.status.sync.revision,.status.sync.status,.status.health.status]|join(" ")'; }
+          function k(){ kubectl -n devops-demo "$@"; }
+          function snap(){
+            k rollout status deployment/demo-web --timeout=120s
+            k get deploy,rs,pods,svc
+            k get endpointslices
+            k port-forward svc/demo-web 18080:80 >/dev/null &
+            pid=$!
+            sleep 3
+            curl -fsS http://127.0.0.1:18080/
+            kill $pid || true
+          }
+          function waitsync(){
+            kubectl -n argocd annotate application demo-web argocd.argoproj.io/refresh=hard --overwrite
+            for x in {1..70}; do
+              state=$(app)
+              echo "$state"
+              if [[ "$state" == "$(git rev-parse HEAD) Synced Healthy" ]]; then return; fi
+              sleep 5
+            done
+            kubectl -n argocd get application demo-web -o yaml
+            exit 1
+          }
+          if ! grep -q '1.0.0' k8s/deployment.yml;then git restore --source=5e717a2 k8s/deployment.yml;git commit -am "chore: reset lab version";git push;fi
+          k apply -f k8s
+          snap
+          kubectl -n argocd wait deploy --all --for=condition=Available --timeout=300s
+          kubectl -n argocd get pods
+          kubectl apply -f argocd/application.yml
+          waitsync
+          kubectl -n argocd get application demo-web -o json | jq '.status.resources'
+          sed -i 's/1\.0\.0/1.1.0/' k8s/deployment.yml
+          git commit -am "feat: update demo version to 1.1.0"
+          git push
+          waitsync
+          snap
+          k scale deployment/demo-web --replicas=1
+          k get deploy
+          sleep 14
+          waitsync
+          snap
+          k get deploy demo-web -o json | jq -e '.spec.replicas==2'
+          sed -i 's/nginx:1.31.10-alpine/nginx:devops-nonexistent-15/' k8s/deployment.yml
+          git commit -am "test: demonstrate invalid image tag"
+          git push
+          function recover(){ git revert --no-edit HEAD && git push; }
+          trap recover EXIT
+          kubectl -n argocd annotate application demo-web argocd.argoproj.io/refresh=hard --overwrite
+          for x in {1..40};do app; k get pods | grep -E 'ImagePullBackOff|ErrImagePull' && break; sleep 5; done
+          k get events --sort-by=.lastTimestamp | tail -12
+          k get pods
+          app
+          trap - EXIT
+          recover
+          waitsync
+          snap
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gitops-log
+          path: out/
