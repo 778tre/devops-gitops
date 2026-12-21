@@ -35,11 +35,12 @@ jobs:
             k rollout status deployment/demo-web --timeout=120s
             k get deploy,rs,pods,svc
             k get endpointslices
-            k port-forward svc/demo-web 18080:80 >/dev/null &
+            kubectl -n devops-demo port-forward svc/demo-web 18080:80 >/dev/null &
             pid=$!
             sleep 3
             curl -fsS http://127.0.0.1:18080/
             kill $pid || true
+            wait $pid || true
           }
           function waitsync(){
             kubectl -n argocd annotate application demo-web argocd.argoproj.io/refresh=hard --overwrite
@@ -67,7 +68,7 @@ jobs:
           snap
           k scale deployment/demo-web --replicas=1
           k get deploy
-          sleep 14
+          sleep 25
           waitsync
           snap
           k get deploy demo-web -o json | jq -e '.spec.replicas==2'
